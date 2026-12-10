@@ -26,3 +26,254 @@ grafana:
 
 opensearch:
   enabled: false
+
+# Per-service settings (applied 2026-12-10, Helm revision 2).
+# - CPU requests and limits on every service: lets the scheduler spread pods across
+#   both nodes and gives "CPU % of limit" / throttling signals in Coralogix.
+#   Memory limits keep the chart defaults (requests default to the limit),
+#   except ad and fraud-detection, raised 300Mi -> 512Mi (ad sat at ~92%,
+#   fraud-detection was OOMKilled). email stays at 100Mi on purpose: the
+#   emailMemoryLeak demo relies on it being OOMKilled.
+# - Probes: the chart schema only accepts httpGet probes, so only HTTP services
+#   with a cheap health path have them. frontend and frontend-proxy are left
+#   without probes on purpose: their "/" calls backend services, and a probe
+#   would take the shop down during failure demos (feature flags).
+# - recommendation: turn off the Python system-metrics instrumentation, which
+#   duplicated the collector's host metrics (system_*_total with
+#   service_name=recommendation).
+components:
+  load-generator:
+    resources:
+      requests:
+        cpu: 500m
+      limits:
+        cpu: 1500m
+    readinessProbe:
+      httpGet:
+        path: /
+        port: 8089
+      initialDelaySeconds: 10
+      periodSeconds: 10
+      timeoutSeconds: 3
+      failureThreshold: 3
+    livenessProbe:
+      httpGet:
+        path: /
+        port: 8089
+      initialDelaySeconds: 120
+      periodSeconds: 20
+      timeoutSeconds: 5
+      failureThreshold: 6
+  frontend:
+    resources:
+      requests:
+        cpu: 100m
+      limits:
+        cpu: 1000m
+  kafka:
+    resources:
+      requests:
+        cpu: 100m
+      limits:
+        cpu: 1000m
+  ad:
+    resources:
+      requests:
+        cpu: 100m
+      limits:
+        cpu: 1000m
+        memory: 512Mi
+  fraud-detection:
+    resources:
+      requests:
+        cpu: 100m
+      limits:
+        cpu: 1000m
+        memory: 512Mi
+  frontend-proxy:
+    resources:
+      requests:
+        cpu: 50m
+      limits:
+        cpu: 500m
+  product-catalog:
+    resources:
+      requests:
+        cpu: 50m
+      limits:
+        cpu: 500m
+  chatbot:
+    resources:
+      requests:
+        cpu: 50m
+      limits:
+        cpu: 500m
+    readinessProbe:
+      httpGet:
+        path: /
+        port: 7860
+      initialDelaySeconds: 10
+      periodSeconds: 10
+      timeoutSeconds: 3
+      failureThreshold: 3
+    livenessProbe:
+      httpGet:
+        path: /
+        port: 7860
+      initialDelaySeconds: 120
+      periodSeconds: 20
+      timeoutSeconds: 5
+      failureThreshold: 6
+  agent:
+    resources:
+      requests:
+        cpu: 50m
+      limits:
+        cpu: 500m
+  mcp:
+    resources:
+      requests:
+        cpu: 50m
+      limits:
+        cpu: 500m
+  recommendation:
+    resources:
+      requests:
+        cpu: 50m
+      limits:
+        cpu: 500m
+    envOverrides:
+    - name: OTEL_PYTHON_DISABLED_INSTRUMENTATIONS
+      value: system_metrics
+  accounting:
+    resources:
+      requests:
+        cpu: 50m
+      limits:
+        cpu: 500m
+  cart:
+    resources:
+      requests:
+        cpu: 50m
+      limits:
+        cpu: 500m
+  checkout:
+    resources:
+      requests:
+        cpu: 25m
+      limits:
+        cpu: 250m
+  currency:
+    resources:
+      requests:
+        cpu: 25m
+      limits:
+        cpu: 250m
+  email:
+    resources:
+      requests:
+        cpu: 25m
+      limits:
+        cpu: 250m
+  payment:
+    resources:
+      requests:
+        cpu: 25m
+      limits:
+        cpu: 250m
+  quote:
+    resources:
+      requests:
+        cpu: 25m
+      limits:
+        cpu: 250m
+  shipping:
+    resources:
+      requests:
+        cpu: 25m
+      limits:
+        cpu: 250m
+  image-provider:
+    resources:
+      requests:
+        cpu: 25m
+      limits:
+        cpu: 250m
+    readinessProbe:
+      httpGet:
+        path: /status
+        port: 8081
+      initialDelaySeconds: 10
+      periodSeconds: 10
+      timeoutSeconds: 3
+      failureThreshold: 3
+    livenessProbe:
+      httpGet:
+        path: /status
+        port: 8081
+      initialDelaySeconds: 60
+      periodSeconds: 20
+      timeoutSeconds: 5
+      failureThreshold: 6
+  valkey-cart:
+    resources:
+      requests:
+        cpu: 25m
+      limits:
+        cpu: 250m
+  astronomy-db:
+    resources:
+      requests:
+        cpu: 25m
+      limits:
+        cpu: 500m
+  flagd:
+    resources:
+      requests:
+        cpu: 25m
+      limits:
+        cpu: 250m
+  telemetry-docs:
+    resources:
+      requests:
+        cpu: 25m
+      limits:
+        cpu: 250m
+    readinessProbe:
+      httpGet:
+        path: /
+        port: 8000
+      initialDelaySeconds: 10
+      periodSeconds: 10
+      timeoutSeconds: 3
+      failureThreshold: 3
+    livenessProbe:
+      httpGet:
+        path: /
+        port: 8000
+      initialDelaySeconds: 60
+      periodSeconds: 20
+      timeoutSeconds: 5
+      failureThreshold: 6
+  opamp-server:
+    resources:
+      requests:
+        cpu: 25m
+      limits:
+        cpu: 250m
+    readinessProbe:
+      httpGet:
+        path: /
+        port: 4321
+      initialDelaySeconds: 10
+      periodSeconds: 10
+      timeoutSeconds: 3
+      failureThreshold: 3
+    livenessProbe:
+      httpGet:
+        path: /
+        port: 4321
+      initialDelaySeconds: 60
+      periodSeconds: 20
+      timeoutSeconds: 5
+      failureThreshold: 6

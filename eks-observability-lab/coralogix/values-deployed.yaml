@@ -93,8 +93,38 @@ opentelemetry-agent:
             / 4))
           - set(span.attributes["gen_ai.usage.output_tokens"], Int(span.cache["output_length"]
             / 4))
+      filter/drop_duplicate_container_logs:
+        error_mode: ignore
+        logs:
+          log_record:
+          - resource.attributes["k8s.namespace.name"] == "demo" and IsMatch(resource.attributes["k8s.container.name"], "^(accounting|ad|cart|checkout|currency|fraud-detection|frontend|kafka|payment|product-catalog|quote|recommendation|shipping)$") and severity_number == SEVERITY_NUMBER_UNSPECIFIED and (severity_text == nil or severity_text == "")
+      transform/file_log_severity:
+        error_mode: ignore
+        log_statements:
+        - context: log
+          statements:
+          - set(log.attributes["cx_sev_tmp"], "1") where log.severity_number == SEVERITY_NUMBER_UNSPECIFIED and (log.severity_text == nil or log.severity_text == "")
+        - conditions:
+          - log.attributes["cx_sev_tmp"] != nil
+          context: log
+          statements:
+          - set(log.severity_number, SEVERITY_NUMBER_INFO)
+          - set(log.severity_number, SEVERITY_NUMBER_WARN) where IsMatch(log.body, "(?i)\\b(warn|warning|failed|failure|error|denied|refused|timeout|timed out|blocked)\\b")
+          - set(log.severity_number, SEVERITY_NUMBER_WARN) where IsMatch(log.body, "HTTP/[0-9.]+\" 4[0-9][0-9]\\b")
+          - set(log.severity_number, SEVERITY_NUMBER_ERROR) where IsMatch(log.body, "\\b(ERROR|FATAL|CRITICAL|PANIC)\\b")
+          - set(log.severity_number, SEVERITY_NUMBER_ERROR) where IsMatch(log.body, "(?i)^\\s*(fail|crit|error|fatal):")
+          - set(log.severity_number, SEVERITY_NUMBER_ERROR) where IsMatch(log.body, "(?i)\\b(exception|traceback|panic)\\b")
+          - set(log.severity_number, SEVERITY_NUMBER_ERROR) where IsMatch(log.body, "HTTP/[0-9.]+\" 5[0-9][0-9]\\b")
+          - set(log.severity_text, "INFO") where log.severity_number == SEVERITY_NUMBER_INFO
+          - set(log.severity_text, "WARN") where log.severity_number == SEVERITY_NUMBER_WARN
+          - set(log.severity_text, "ERROR") where log.severity_number == SEVERITY_NUMBER_ERROR
+          - delete_key(log.attributes, "cx_sev_tmp")
     service:
       pipelines:
+        logs:
+          processors:
+          - filter/drop_duplicate_container_logs
+          - transform/file_log_severity
         metrics:
           processors:
           - transform/dedupe_total
@@ -565,6 +595,18 @@ opentelemetry-cluster-collector:
   tolerations: []
 opentelemetry-ebpf-instrumentation:
   enabled: true
+  config:
+    data:
+      # Instrument every namespace except Coralogix's own components and the load generator
+      # (synthetic traffic). Keeps eBPF spans for kafka, valkey-cart and astronomy-db, which have no SDK.
+      discovery:
+        instrument:
+        - k8s_namespace: '*'
+        exclude_instrument:
+        - exe_path: '*ebpf-instrument*'
+        - exe_path: '*otelcol*'
+        - k8s_namespace: coralogix
+        - k8s_deployment_name: load-generator
   k8sCache:
     replicas: 2
     resources:
