@@ -1,0 +1,41 @@
+opentelemetry-agent:
+  extraConfig:
+    processors:
+      transform/scenario006-metric-normalization:
+        error_mode: ignore
+        metric_statements:
+          - context: datapoint
+            conditions:
+              - |
+                resource.attributes["deployment.environment"] == "training"
+                and scope.name == "quota-chaos-generator"
+                and (metric.name == "calls_total"
+                or metric.name == "duration_ms"
+                or metric.name == "db_calls_total")
+            statements:
+              - |
+                replace_pattern(datapoint.attributes["span_name"],
+                "^frontenddb/start_login[?].*$",
+                "frontenddb/start_login")
+              - |
+                replace_pattern(datapoint.attributes["span_name"],
+                "^GET /api/users/[^/]+$",
+                "GET /api/users/{id}")
+              - |
+                replace_pattern(datapoint.attributes["span_name"],
+                "^POST /api/orders/[0-9]+$",
+                "POST /api/orders/{id}")
+              - |
+                replace_pattern(datapoint.attributes["span_name"],
+                "^SELECT [*] FROM users WHERE id = [0-9]+$",
+                "SELECT * FROM users WHERE id = ?")
+              - |
+                replace_pattern(datapoint.attributes["span_name"],
+                "^INSERT INTO events VALUES [(][0-9]+[)]$",
+                "INSERT INTO events VALUES (?)")
+              - delete_key(datapoint.attributes, "process_command_line")
+    service:
+      pipelines:
+        metrics:
+          processors:
+            - transform/scenario006-metric-normalization

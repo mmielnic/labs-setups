@@ -1,0 +1,43 @@
+global:
+  clusterName: kind-local
+  deploymentEnvironmentName: kind-local
+  domain: us2.coralogix.com
+opentelemetry-agent:
+  extraConfig:
+    processors:
+      transform/http_span_names:
+        error_mode: ignore
+        trace_statements:
+        - conditions:
+          - resource.attributes["service.name"] == "http-span-naming-demo" and span.kind
+            == SPAN_KIND_CLIENT and IsString(span.attributes["url.full"])
+          context: span
+          statements:
+          - set(span.name, "GET /health") where span.name == "GET" and IsMatch(span.attributes["url.full"],
+            "^http://localhost:8000/health([?].*)?$")
+          - set(span.name, "GET /users/{user_id}") where span.name == "GET" and IsMatch(span.attributes["url.full"],
+            "^http://localhost:8000/users/[^/?#]+([?].*)?$")
+          - set(span.name, "GET /orders/{order_id}") where span.name == "GET" and
+            IsMatch(span.attributes["url.full"], "^http://localhost:8000/orders/[^/?#]+([?].*)?$")
+          - set(span.name, "GET /downstream/data") where span.name == "GET" and IsMatch(span.attributes["url.full"],
+            "^http://localhost:8000/downstream/data([?].*)?$")
+          - set(span.name, "POST /downstream/submit") where span.name == "POST" and
+            IsMatch(span.attributes["url.full"], "^http://localhost:8000/downstream/submit([?].*)?$")
+        - conditions:
+          - resource.attributes["service.name"] == "http-span-naming-demo" and span.kind
+            == SPAN_KIND_SERVER
+          context: span
+          statements:
+          - set(span.name, "GET /orders/{order_id}") where span.name == "GET /orders/*"
+            and span.attributes["http.route"] == "/orders/{order_id}" and span.attributes["http.request.method"]
+            == "GET"
+          - set(span.name, "GET /users/{user_id}") where span.name == "GET /users/*"
+            and span.attributes["http.route"] == "/users/{user_id}" and span.attributes["http.request.method"]
+            == "GET"
+    service:
+      pipelines:
+        traces:
+          processors:
+          - transform/http_span_names
+opentelemetry-gateway:
+  enabled: false

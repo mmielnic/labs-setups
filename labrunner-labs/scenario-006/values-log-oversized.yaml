@@ -1,0 +1,35 @@
+opentelemetry-agent:
+  extraConfig:
+    processors:
+      transform/scenario006-oversized-logs:
+        error_mode: ignore
+        log_statements:
+          - context: log
+            conditions:
+              - |
+                resource.attributes["deployment.environment"] == "training"
+                and scope.name == "quota-chaos-generator"
+                and IsString(log.body)
+                and log.severity_number < SEVERITY_NUMBER_WARN
+            statements:
+              - |
+                set(log.attributes["optimization.original_body_size"], Len(log.body))
+                where Len(log.body) > 32000
+                and IsMatch(log.body, "^(Checksum validation block:|[{].*data_export)")
+              - |
+                set(log.attributes["optimization.body_reduced"], true)
+                where log.attributes["optimization.original_body_size"] != nil
+              - |
+                set(log.body, "Checksum validation block: oversized payload omitted")
+                where log.attributes["optimization.body_reduced"] == true
+                and IsMatch(log.body, "^Checksum validation block:")
+              - |
+                set(log.body, "Data export: oversized JSON payload omitted")
+                where log.attributes["optimization.body_reduced"] == true
+                and IsMatch(log.body, "^[{].*data_export")
+    service:
+      pipelines:
+        logs:
+          processors:
+            - filter/scenario006-low-value
+            - transform/scenario006-oversized-logs

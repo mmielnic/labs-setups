@@ -1,0 +1,52 @@
+opentelemetry-agent:
+  extraConfig:
+    connectors:
+      forward/scenario006-traces: {}
+
+    processors:
+      filter/scenario006-healthcheck:
+        error_mode: ignore
+        traces:
+          span:
+            - |
+              resource.attributes["deployment.environment"] == "training"
+              and instrumentation_scope.name == "quota-chaos-generator"
+              and status.code != STATUS_CODE_ERROR
+              and kind == SPAN_KIND_SERVER
+              and (
+                (
+                  attributes["http.method"] == "GET"
+                  and attributes["http.status_code"] == 200
+                  and IsMatch(attributes["user_agent.original"], "^kube-probe.*")
+                  and IsMatch(attributes["http.target"], "^/(health|healthz|actuator/health|ready|readyz|ping|status|live)$")
+                )
+                or
+                (
+                  attributes["rpc.system"] == "grpc"
+                  and attributes["rpc.service"] == "grpc.health.v1.Health"
+                  and attributes["rpc.method"] == "Check"
+                  and (
+                    attributes["rpc.grpc.status_code"] == nil
+                    or attributes["rpc.grpc.status_code"] == 0
+                  )
+                )
+              )
+
+    service:
+      pipelines:
+        traces:
+          exporters:
+            - spanmetrics
+            - forward/db
+            - forward/compact
+            - forward/db_compact
+            - forward/scenario006-traces
+
+        traces/scenario006-optimized:
+          receivers:
+            - forward/scenario006-traces
+          processors:
+            - filter/scenario006-healthcheck
+            - batch
+          exporters:
+            - coralogix

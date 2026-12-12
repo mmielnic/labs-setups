@@ -1,0 +1,131 @@
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: localhost:4318
+
+connectors:
+  forward/scenario006-traces: {}
+
+processors:
+  filter/scenario006-healthcheck:
+    error_mode: ignore
+    trace_conditions:
+    - |
+      resource.attributes["deployment.environment"] == "training"
+      and scope.name == "quota-chaos-generator"
+      and span.status.code != STATUS_CODE_ERROR
+      and span.kind == SPAN_KIND_SERVER
+      and (
+        (
+          span.attributes["http.method"] == "GET"
+          and span.attributes["http.status_code"] == 200
+          and IsMatch(span.attributes["user_agent.original"], "^kube-probe.*")
+          and IsMatch(span.attributes["http.target"], "^/(health|healthz|actuator/health|ready|readyz|ping|status|live)$")
+        )
+        or
+        (
+          span.attributes["rpc.system"] == "grpc"
+          and span.attributes["rpc.service"] == "grpc.health.v1.Health"
+          and span.attributes["rpc.method"] == "Check"
+          and (
+            span.attributes["rpc.grpc.status_code"] == nil
+            or span.attributes["rpc.grpc.status_code"] == 0
+          )
+        )
+      )
+
+  tail_sampling/scenario006:
+    decision_wait: 10s
+    expected_new_traces_per_sec: 50
+    num_traces: 10000
+    policies:
+    - name: preserve-unrelated-workloads
+      ottl_condition:
+        error_mode: ignore
+        span:
+        - |
+          resource.attributes["deployment.environment"] != "training"
+          or scope.name != "quota-chaos-generator"
+      type: ottl_condition
+    - name: preserve-unknown-criticality
+      ottl_condition:
+        error_mode: ignore
+        span:
+        - |
+          resource.attributes["cx.criticality"] != "critical"
+          and resource.attributes["cx.criticality"] != "non-critical"
+      type: ottl_condition
+    - name: critical-errors-100
+      ottl_condition:
+        error_mode: ignore
+        span:
+        - |
+          resource.attributes["deployment.environment"] == "training"
+          and scope.name == "quota-chaos-generator"
+          and resource.attributes["cx.criticality"] == "critical"
+          and span.status.code == STATUS_CODE_ERROR
+      type: ottl_condition
+    - and:
+        and_sub_policy:
+        - name: noncritical-error-condition
+          ottl_condition:
+            error_mode: ignore
+            span:
+            - |
+              resource.attributes["deployment.environment"] == "training"
+              and scope.name == "quota-chaos-generator"
+              and resource.attributes["cx.criticality"] == "non-critical"
+              and span.status.code == STATUS_CODE_ERROR
+          type: ottl_condition
+        - name: retain-ten-percent
+          probabilistic:
+            sampling_percentage: 10
+          type: probabilistic
+      name: noncritical-errors-10
+      type: and
+    - and:
+        and_sub_policy:
+        - name: normal-span-condition
+          ottl_condition:
+            error_mode: ignore
+            span:
+            - |
+              resource.attributes["deployment.environment"] == "training"
+              and scope.name == "quota-chaos-generator"
+              and span.status.code != STATUS_CODE_ERROR
+              and (
+                resource.attributes["cx.criticality"] == "critical"
+                or resource.attributes["cx.criticality"] == "non-critical"
+              )
+          type: ottl_condition
+        - name: retain-one-percent
+          probabilistic:
+            sampling_percentage: 1
+          type: probabilistic
+      name: normal-traces-1
+      type: and
+
+  batch: {}
+
+exporters:
+  debug:
+    verbosity: detailed
+
+service:
+  pipelines:
+    traces:
+      receivers:
+        - otlp
+      exporters:
+        - forward/scenario006-traces
+
+    traces/scenario006-optimized:
+      receivers:
+        - forward/scenario006-traces
+      processors:
+        - filter/scenario006-healthcheck
+        - tail_sampling/scenario006
+        - batch
+      exporters:
+        - debug

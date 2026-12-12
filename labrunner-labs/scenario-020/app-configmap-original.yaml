@@ -1,0 +1,557 @@
+apiVersion: v1
+data:
+  main.py: |
+    #!/usr/bin/env python3
+    """Scenario 020: provision parsing + alert, then emit buffered ERROR bursts (shipper delay simulation)."""
+    from __future__ import annotations
+
+    import json
+    import os
+    import sys
+    import time
+    import urllib.error
+    import urllib.request
+    import uuid
+    from datetime import datetime, timezone
+    from typing import Any, Dict, List, Optional, Tuple
+
+    PARSING_GROUP_NAME = "scenario-020 delayed log alert training"
+    OTEL_RULE_GROUP_NAME = "k8s Opentelemetry parsing"
+    ALERT_NAME = "training-scenario-020-error-burst"
+    ALERT_DESCRIPTION = "Scenario 020: more than 50 ERROR logs in 5 minutes (API minimum window)"
+    SCENARIO_ID = "020"
+
+    KEY = "".join((os.environ.get("CORALOGIX_PERSONAL_KEY") or "").split())
+    DOMAIN = os.environ.get("CORALOGIX_DOMAIN", "").strip()
+    _UA_DEFAULT = "curl/8.7.1"
+    HTTP_USER_AGENT = (os.environ.get("CORALOGIX_HTTP_USER_AGENT") or "").strip() or _UA_DEFAULT
+    PARSING_MODE = (os.environ.get("PARSING_MODE") or "timestamp_override").strip().lower()
+    ALERT_LUCENE_QUERY = (os.environ.get("ALERT_LUCENE_QUERY") or "scenario_id:020").strip()
+
+    # v5 Alerts API has no 2-minute window; smallest is 5 minutes (see Coralogix LogsTimeWindowValue).
+    ALERT_WINDOW_MINUTES_MAP = {
+        2: "LOGS_TIME_WINDOW_VALUE_MINUTES_5_OR_UNSPECIFIED",
+        5: "LOGS_TIME_WINDOW_VALUE_MINUTES_5_OR_UNSPECIFIED",
+        10: "LOGS_TIME_WINDOW_VALUE_MINUTES_10",
+        15: "LOGS_TIME_WINDOW_VALUE_MINUTES_15",
+        20: "LOGS_TIME_WINDOW_VALUE_MINUTES_20",
+        30: "LOGS_TIME_WINDOW_VALUE_MINUTES_30",
+    }
+
+
+    def _int_env(name: str, default: int, minimum: int = 1) -> int:
+        try:
+            v = int(str(os.environ.get(name, str(default))).strip())
+        except (TypeError, ValueError):
+            v = default
+        return max(v, minimum)
+
+
+    SHIP_BATCH_SECONDS = _int_env("SHIP_BATCH_SECONDS", 420, 1)
+    ERROR_BURST_COUNT = _int_env("ERROR_BURST_COUNT", 60, 1)
+    BURST_SPAN_SECONDS = _int_env("BURST_SPAN_SECONDS", 45, 1)
+    CYCLE_PAUSE_SECONDS = _int_env("CYCLE_PAUSE_SECONDS", 60, 0)
+    ALERT_WINDOW_MINUTES = _int_env("ALERT_WINDOW_MINUTES", 5, 1)
+    ALERT_THRESHOLD = _int_env("ALERT_THRESHOLD", 50, 1)
+
+
+    def coralogix_api_base_url(domain_raw: str) -> str:
+        d = domain_raw.strip()
+        if not d:
+            return ""
+        low = d.lower()
+        for prefix in ("https://", "http://"):
+            if low.startswith(prefix):
+                d = d[len(prefix) :]
+                low = d.lower()
+        d = d.split("/")[0].strip()
+        if not d:
+            return ""
+        if d.lower().startswith("api."):
+            return f"https://{d}"
+        return f"https://api.{d}"
+
+
+    API_BASE = coralogix_api_base_url(DOMAIN)
+    MGMT_OPENAPI_LATEST = f"{API_BASE}/mgmt/openapi/latest" if API_BASE else ""
+    MGMT_OPENAPI_5 = f"{API_BASE}/mgmt/openapi/5" if API_BASE else ""
+    RULE_GROUPS_URL = f"{MGMT_OPENAPI_LATEST}/parsing-rules/rule-groups/v1" if MGMT_OPENAPI_LATEST else ""
+    ALERTS_URL = f"{MGMT_OPENAPI_5}/alerts/alerts/v3" if MGMT_OPENAPI_5 else ""
+
+
+    def ingest_dims() -> Tuple[str, str]:
+        app = (os.environ.get("CX_INGEST_APPLICATION_NAME") or "").strip()
+        sub = (os.environ.get("CX_INGEST_SUBSYSTEM_NAME") or "").strip()
+        return app, sub
+
+
+    def emit(level: str, message: str, **extra: Any) -> None:
+        app, sub = ingest_dims()
+        rec: Dict[str, Any] = {
+            "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z",
+            "level": level.upper(),
+            "message": message,
+            "component": "scenario-020",
+            "scenario_id": SCENARIO_ID,
+            "applicationName": app,
+            "subsystemName": sub,
+            **extra,
+        }
+        print(json.dumps(rec, ensure_ascii=False), flush=True)
+
+
+    def _auth_headers(method: str, body: Optional[Any]) -> Dict[str, str]:
+        h: Dict[str, str] = {
+            "Authorization": f"Bearer {KEY}",
+            "User-Agent": HTTP_USER_AGENT,
+        }
+        if body is not None or method.upper() in ("POST", "PUT", "PATCH"):
+            h["Content-Type"] = "application/json"
+        return h
+
+
+    def http_json_or_fail(method: str, url: str, body: Optional[Any] = None) -> Any:
+        data = None
+        headers = _auth_headers(method, body)
+        if body is not None:
+            data = json.dumps(body).encode("utf-8")
+        req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=120) as resp:
+                raw = resp.read().decode("utf-8")
+                if not raw.strip():
+                    return None
+                return json.loads(raw)
+        except urllib.error.HTTPError as e:
+            detail = e.read().decode("utf-8", errors="replace")
+            raise RuntimeError(f"HTTP {e.code} {method} {url}: {detail[:4000]}") from e
+
+
+    def _http_error_hint(err_text: str) -> str:
+        if "403" in err_text or "1010" in err_text:
+            return "Use a Personal API key with the required preset (Parsing rules or Alerts)."
+        if "400" in err_text:
+            return "Request body rejected (check enum values and field names in the error text)."
+        return ""
+
+
+    def _rule_sets_from_response(raw: Any) -> list:
+        if raw is None:
+            return []
+        if isinstance(raw, dict):
+            for key in ("ruleGroups", "companyRulesData", "data", "items", "ruleSets"):
+                v = raw.get(key)
+                if isinstance(v, list):
+                    return v
+        if isinstance(raw, list):
+            return raw
+        return []
+
+
+    def rule_group_order_after_otel(groups: List[Any]) -> int:
+        orders: List[int] = []
+        otel_order: Optional[int] = None
+        for g in groups:
+            if not isinstance(g, dict):
+                continue
+            o = g.get("order")
+            if isinstance(o, (int, float)):
+                io = int(o)
+                orders.append(io)
+                if g.get("name") == OTEL_RULE_GROUP_NAME:
+                    otel_order = io
+        mx = max(orders) if orders else 0
+        floor = max(mx, otel_order if otel_order is not None else 0)
+        return floor + 1
+
+
+    def _severity_extract_subgroup(order: int) -> Dict[str, Any]:
+        return {
+            "order": order,
+            "enabled": True,
+            "rules": [
+                {
+                    "name": "JSON extract level to severity",
+                    "description": "Map JSON level field to Coralogix severity for alert filters",
+                    "enabled": True,
+                    "order": 1,
+                    "sourceField": "text.level",
+                    "parameters": {
+                        "jsonExtractParameters": {
+                            "destinationFieldType": "DESTINATION_FIELD_SEVERITY",
+                            "rule": "level",
+                        }
+                    },
+                }
+            ],
+        }
+
+
+    def _timestamp_extract_subgroup(order: int) -> Dict[str, Any]:
+        return {
+            "order": order,
+            "enabled": True,
+            "rules": [
+                {
+                    "name": "Timestamp extract from log body",
+                    "description": "Override Coralogix timestamp with JSON timestamp field (training misconfig)",
+                    "enabled": True,
+                    "order": 1,
+                    "sourceField": "text.timestamp",
+                    "parameters": {
+                        "extractTimestampParameters": {
+                            "format": "%Y-%m-%dT%H:%M:%S.%fZ",
+                            "standard": "STRFTIME",
+                        }
+                    },
+                }
+            ],
+        }
+
+
+    def _event_timestamp_subgroup(order: int) -> Dict[str, Any]:
+        return {
+            "order": order,
+            "enabled": True,
+            "rules": [
+                {
+                    "name": "Copy timestamp to event_timestamp",
+                    "description": "Preserve original event time without overriding system timestamp",
+                    "enabled": True,
+                    "order": 1,
+                    "sourceField": "text.timestamp",
+                    "parameters": {
+                        "extractParameters": {
+                            "rule": "(?P<event_timestamp>.*)",
+                        }
+                    },
+                }
+            ],
+        }
+
+
+    def parsing_rule_subgroups() -> List[Dict[str, Any]]:
+        subgroups = [_severity_extract_subgroup(1)]
+        if PARSING_MODE == "timestamp_override":
+            subgroups.append(_timestamp_extract_subgroup(2))
+        elif PARSING_MODE == "event_field":
+            subgroups.append(_event_timestamp_subgroup(2))
+        elif PARSING_MODE == "ingestion":
+            pass
+        else:
+            emit("WARNING", "Unknown PARSING_MODE; using timestamp_override", parsing_mode=PARSING_MODE)
+            subgroups.append(_timestamp_extract_subgroup(2))
+        return subgroups
+
+
+    def ensure_parsing_rule_group() -> None:
+        app, sub = ingest_dims()
+        if not app or not sub:
+            emit(
+                "ERROR",
+                "Set CX_INGEST_APPLICATION_NAME and CX_INGEST_SUBSYSTEM_NAME to match OTel ingest dimensions",
+            )
+            sys.exit(1)
+        if not KEY or not DOMAIN:
+            emit("ERROR", "CORALOGIX_PERSONAL_KEY and CORALOGIX_DOMAIN are required")
+            sys.exit(1)
+        if not RULE_GROUPS_URL:
+            emit("ERROR", "Could not derive rule groups URL from CORALOGIX_DOMAIN")
+            sys.exit(1)
+
+        try:
+            existing_raw = http_json_or_fail("GET", RULE_GROUPS_URL)
+        except Exception as e:
+            emit("ERROR", "Parsing rules GET failed", error=str(e)[:2000])
+            sys.exit(1)
+
+        groups = _rule_sets_from_response(existing_raw)
+        for g in groups:
+            if isinstance(g, dict) and g.get("name") == PARSING_GROUP_NAME:
+                emit(
+                    "INFO",
+                    "Parsing rule group already exists; skipping create",
+                    group_name=PARSING_GROUP_NAME,
+                    parsing_mode=PARSING_MODE,
+                    hint="Delete the group in Coralogix UI or remove this scenario via the training CLI before changing PARSING_MODE",
+                )
+                return
+
+        next_order = rule_group_order_after_otel(groups)
+        create_body = {
+            "name": PARSING_GROUP_NAME,
+            "description": "Scenario 020: severity mapping + optional timestamp extract for delayed-log-alert training",
+            "enabled": True,
+            "order": next_order,
+            "ruleMatchers": [
+                {"applicationName": {"value": app}},
+                {"subsystemName": {"value": sub}},
+            ],
+            "ruleSubgroups": parsing_rule_subgroups(),
+        }
+
+        try:
+            http_json_or_fail("POST", RULE_GROUPS_URL, create_body)
+        except RuntimeError as e:
+            et = str(e)
+            hint = _http_error_hint(et)
+            emit(
+                "ERROR",
+                "Rule group POST failed"
+                + (f" ({hint})" if hint else ""),
+                error=et[:2000],
+            )
+            sys.exit(1)
+
+        emit(
+            "INFO",
+            "Parsing rule group created",
+            group_name=PARSING_GROUP_NAME,
+            rule_group_order=next_order,
+            parsing_mode=PARSING_MODE,
+        )
+
+
+    def _alert_defs_from_response(raw: Any) -> List[Dict[str, Any]]:
+        if isinstance(raw, dict):
+            for key in ("alertDefs", "alert_defs", "data", "items"):
+                v = raw.get(key)
+                if isinstance(v, list):
+                    return [x for x in v if isinstance(x, dict)]
+        if isinstance(raw, list):
+            return [x for x in raw if isinstance(x, dict)]
+        return []
+
+
+    def _alert_name(item: Dict[str, Any]) -> Optional[str]:
+        props = item.get("alertDefProperties")
+        if isinstance(props, dict):
+            n = props.get("name")
+            if isinstance(n, str):
+                return n
+        n = item.get("name")
+        return n if isinstance(n, str) else None
+
+
+    def alert_time_window_enum() -> str:
+        if ALERT_WINDOW_MINUTES == 2:
+            emit(
+                "WARNING",
+                "ALERT_WINDOW_MINUTES=2 is not supported by the Alerts API; using 5-minute window",
+                requested_minutes=2,
+            )
+        return ALERT_WINDOW_MINUTES_MAP.get(
+            ALERT_WINDOW_MINUTES,
+            "LOGS_TIME_WINDOW_VALUE_MINUTES_5_OR_UNSPECIFIED",
+        )
+
+
+    def alert_create_body(app: str, sub: str) -> Dict[str, Any]:
+        return {
+            "alertDefProperties": {
+                "name": ALERT_NAME,
+                "description": ALERT_DESCRIPTION,
+                "enabled": True,
+                "type": "ALERT_DEF_TYPE_LOGS_THRESHOLD",
+                "logsThreshold": {
+                    "logsFilter": {
+                        "simpleFilter": {
+                            "luceneQuery": ALERT_LUCENE_QUERY,
+                            "labelFilters": {
+                                "subsystemName": [
+                                    {
+                                        "operation": "LOG_FILTER_OPERATION_TYPE_IS_OR_UNSPECIFIED",
+                                        "value": sub,
+                                    }
+                                ],
+                                "severities": ["LOG_SEVERITY_ERROR"],
+                            },
+                        }
+                    },
+                    "rules": [
+                        {
+                            "condition": {
+                                "conditionType": "LOGS_THRESHOLD_CONDITION_TYPE_MORE_THAN_OR_UNSPECIFIED",
+                                "threshold": ALERT_THRESHOLD,
+                                "timeWindow": {
+                                    "logsTimeWindowSpecificValue": alert_time_window_enum(),
+                                },
+                            },
+                            "override": {
+                                "priority": "ALERT_DEF_PRIORITY_P5_OR_UNSPECIFIED",
+                            },
+                        }
+                    ],
+                },
+            }
+        }
+
+
+    def ensure_alert() -> None:
+        app, sub = ingest_dims()
+        if not KEY or not DOMAIN:
+            emit("ERROR", "CORALOGIX_PERSONAL_KEY and CORALOGIX_DOMAIN are required to create the alert")
+            sys.exit(1)
+        if not ALERTS_URL:
+            emit("ERROR", "Could not derive alerts URL from CORALOGIX_DOMAIN")
+            sys.exit(1)
+
+        window_enum = alert_time_window_enum()
+        emit(
+            "INFO",
+            "Alert sync starting",
+            alert_name=ALERT_NAME,
+            threshold=ALERT_THRESHOLD,
+            window_minutes=ALERT_WINDOW_MINUTES,
+            logs_time_window_enum=window_enum,
+            lucene_query=ALERT_LUCENE_QUERY,
+        )
+
+        try:
+            existing = http_json_or_fail("GET", ALERTS_URL)
+        except Exception as e:
+            emit("ERROR", "GET /alerts/alerts/v3 failed", error=str(e)[:2000])
+            sys.exit(1)
+
+        for item in _alert_defs_from_response(existing):
+            if _alert_name(item) == ALERT_NAME:
+                emit(
+                    "INFO",
+                    "Alert already exists; skipping create",
+                    alert_name=ALERT_NAME,
+                    alert_id=item.get("id"),
+                    hint="Delete the alert in Coralogix UI before changing ALERT_WINDOW_MINUTES or threshold",
+                )
+                return
+
+        try:
+            created = http_json_or_fail("POST", ALERTS_URL, alert_create_body(app, sub))
+        except RuntimeError as e:
+            et = str(e)
+            hint = _http_error_hint(et)
+            emit(
+                "ERROR",
+                "POST /alerts/alerts/v3 failed" + (f" ({hint})" if hint else ""),
+                error=et[:2000],
+            )
+            sys.exit(1)
+
+        new_id: Optional[str] = None
+        if isinstance(created, dict):
+            ad = created.get("alertDef")
+            if isinstance(ad, dict) and isinstance(ad.get("id"), str):
+                new_id = ad.get("id")
+        emit("INFO", "Alert created", alert_name=ALERT_NAME, alert_id=new_id)
+
+
+    def utc_now_log_timestamp() -> str:
+        return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+
+    def make_error_record(app: str, sub: str, burst_id: str, message: str) -> Dict[str, Any]:
+        return {
+            "timestamp": utc_now_log_timestamp(),
+            "level": "ERROR",
+            "severity": 5,
+            "severityText": "error",
+            "applicationName": app,
+            "subsystemName": sub,
+            "scenario_id": SCENARIO_ID,
+            "burst_id": burst_id,
+            "message": message,
+        }
+
+
+    def run_log_pipeline() -> None:
+        app, sub = ingest_dims()
+        emit(
+            "INFO",
+            "Log pipeline starting",
+            ship_batch_seconds=SHIP_BATCH_SECONDS,
+            error_burst_count=ERROR_BURST_COUNT,
+            burst_span_seconds=BURST_SPAN_SECONDS,
+            cycle_pause_seconds=CYCLE_PAUSE_SECONDS,
+        )
+
+        cycle = 0
+        while True:
+            cycle += 1
+            burst_id = str(uuid.uuid4())
+            event_time_start = utc_now_log_timestamp()
+            batch: List[Dict[str, Any]] = []
+            interval = BURST_SPAN_SECONDS / float(ERROR_BURST_COUNT)
+
+            emit(
+                "INFO",
+                "Burst generation started",
+                cycle=cycle,
+                burst_id=burst_id,
+                event_time_start=event_time_start,
+                queued_target=ERROR_BURST_COUNT,
+            )
+
+            for i in range(ERROR_BURST_COUNT):
+                batch.append(
+                    make_error_record(
+                        app,
+                        sub,
+                        burst_id,
+                        f"simulated payment failure burst={burst_id} seq={i + 1}",
+                    )
+                )
+                if i < ERROR_BURST_COUNT - 1:
+                    time.sleep(interval)
+
+            emit(
+                "INFO",
+                "Burst queued; simulating shipper batch delay",
+                burst_id=burst_id,
+                queued=len(batch),
+                ship_delay_seconds=SHIP_BATCH_SECONDS,
+                first_event_timestamp=batch[0]["timestamp"] if batch else None,
+                last_event_timestamp=batch[-1]["timestamp"] if batch else None,
+            )
+            time.sleep(float(SHIP_BATCH_SECONDS))
+
+            for rec in batch:
+                print(json.dumps(rec, ensure_ascii=False), flush=True)
+
+            emit(
+                "INFO",
+                "Burst flushed to stdout",
+                burst_id=burst_id,
+                flushed=len(batch),
+                ship_delay_seconds=SHIP_BATCH_SECONDS,
+            )
+
+            if CYCLE_PAUSE_SECONDS > 0:
+                time.sleep(float(CYCLE_PAUSE_SECONDS))
+
+
+    def main() -> None:
+        emit(
+            "INFO",
+            "Scenario 020 bootstrap",
+            parsing_mode=PARSING_MODE,
+            ship_batch_seconds=SHIP_BATCH_SECONDS,
+        )
+        ensure_parsing_rule_group()
+        ensure_alert()
+        run_log_pipeline()
+
+
+    if __name__ == "__main__":
+        main()
+kind: ConfigMap
+metadata:
+  annotations:
+    kubectl.kubernetes.io/last-applied-configuration: |
+      {"apiVersion":"v1","data":{"main.py":"#!/usr/bin/env python3\n\"\"\"Scenario 020: provision parsing + alert, then emit buffered ERROR bursts (shipper delay simulation).\"\"\"\nfrom __future__ import annotations\n\nimport json\nimport os\nimport sys\nimport time\nimport urllib.error\nimport urllib.request\nimport uuid\nfrom datetime import datetime, timezone\nfrom typing import Any, Dict, List, Optional, Tuple\n\nPARSING_GROUP_NAME = \"scenario-020 delayed log alert training\"\nOTEL_RULE_GROUP_NAME = \"k8s Opentelemetry parsing\"\nALERT_NAME = \"training-scenario-020-error-burst\"\nALERT_DESCRIPTION = \"Scenario 020: more than 50 ERROR logs in 5 minutes (API minimum window)\"\nSCENARIO_ID = \"020\"\n\nKEY = \"\".join((os.environ.get(\"CORALOGIX_PERSONAL_KEY\") or \"\").split())\nDOMAIN = os.environ.get(\"CORALOGIX_DOMAIN\", \"\").strip()\n_UA_DEFAULT = \"curl/8.7.1\"\nHTTP_USER_AGENT = (os.environ.get(\"CORALOGIX_HTTP_USER_AGENT\") or \"\").strip() or _UA_DEFAULT\nPARSING_MODE = (os.environ.get(\"PARSING_MODE\") or \"timestamp_override\").strip().lower()\nALERT_LUCENE_QUERY = (os.environ.get(\"ALERT_LUCENE_QUERY\") or \"scenario_id:020\").strip()\n\n# v5 Alerts API has no 2-minute window; smallest is 5 minutes (see Coralogix LogsTimeWindowValue).\nALERT_WINDOW_MINUTES_MAP = {\n    2: \"LOGS_TIME_WINDOW_VALUE_MINUTES_5_OR_UNSPECIFIED\",\n    5: \"LOGS_TIME_WINDOW_VALUE_MINUTES_5_OR_UNSPECIFIED\",\n    10: \"LOGS_TIME_WINDOW_VALUE_MINUTES_10\",\n    15: \"LOGS_TIME_WINDOW_VALUE_MINUTES_15\",\n    20: \"LOGS_TIME_WINDOW_VALUE_MINUTES_20\",\n    30: \"LOGS_TIME_WINDOW_VALUE_MINUTES_30\",\n}\n\n\ndef _int_env(name: str, default: int, minimum: int = 1) -\u003e int:\n    try:\n        v = int(str(os.environ.get(name, str(default))).strip())\n    except (TypeError, ValueError):\n        v = default\n    return max(v, minimum)\n\n\nSHIP_BATCH_SECONDS = _int_env(\"SHIP_BATCH_SECONDS\", 420, 1)\nERROR_BURST_COUNT = _int_env(\"ERROR_BURST_COUNT\", 60, 1)\nBURST_SPAN_SECONDS = _int_env(\"BURST_SPAN_SECONDS\", 45, 1)\nCYCLE_PAUSE_SECONDS = _int_env(\"CYCLE_PAUSE_SECONDS\", 60, 0)\nALERT_WINDOW_MINUTES = _int_env(\"ALERT_WINDOW_MINUTES\", 5, 1)\nALERT_THRESHOLD = _int_env(\"ALERT_THRESHOLD\", 50, 1)\n\n\ndef coralogix_api_base_url(domain_raw: str) -\u003e str:\n    d = domain_raw.strip()\n    if not d:\n        return \"\"\n    low = d.lower()\n    for prefix in (\"https://\", \"http://\"):\n        if low.startswith(prefix):\n            d = d[len(prefix) :]\n            low = d.lower()\n    d = d.split(\"/\")[0].strip()\n    if not d:\n        return \"\"\n    if d.lower().startswith(\"api.\"):\n        return f\"https://{d}\"\n    return f\"https://api.{d}\"\n\n\nAPI_BASE = coralogix_api_base_url(DOMAIN)\nMGMT_OPENAPI_LATEST = f\"{API_BASE}/mgmt/openapi/latest\" if API_BASE else \"\"\nMGMT_OPENAPI_5 = f\"{API_BASE}/mgmt/openapi/5\" if API_BASE else \"\"\nRULE_GROUPS_URL = f\"{MGMT_OPENAPI_LATEST}/parsing-rules/rule-groups/v1\" if MGMT_OPENAPI_LATEST else \"\"\nALERTS_URL = f\"{MGMT_OPENAPI_5}/alerts/alerts/v3\" if MGMT_OPENAPI_5 else \"\"\n\n\ndef ingest_dims() -\u003e Tuple[str, str]:\n    app = (os.environ.get(\"CX_INGEST_APPLICATION_NAME\") or \"\").strip()\n    sub = (os.environ.get(\"CX_INGEST_SUBSYSTEM_NAME\") or \"\").strip()\n    return app, sub\n\n\ndef emit(level: str, message: str, **extra: Any) -\u003e None:\n    app, sub = ingest_dims()\n    rec: Dict[str, Any] = {\n        \"timestamp\": datetime.now(timezone.utc).strftime(\"%Y-%m-%dT%H:%M:%S.%f\")[:-3] + \"Z\",\n        \"level\": level.upper(),\n        \"message\": message,\n        \"component\": \"scenario-020\",\n        \"scenario_id\": SCENARIO_ID,\n        \"applicationName\": app,\n        \"subsystemName\": sub,\n        **extra,\n    }\n    print(json.dumps(rec, ensure_ascii=False), flush=True)\n\n\ndef _auth_headers(method: str, body: Optional[Any]) -\u003e Dict[str, str]:\n    h: Dict[str, str] = {\n        \"Authorization\": f\"Bearer {KEY}\",\n        \"User-Agent\": HTTP_USER_AGENT,\n    }\n    if body is not None or method.upper() in (\"POST\", \"PUT\", \"PATCH\"):\n        h[\"Content-Type\"] = \"application/json\"\n    return h\n\n\ndef http_json_or_fail(method: str, url: str, body: Optional[Any] = None) -\u003e Any:\n    data = None\n    headers = _auth_headers(method, body)\n    if body is not None:\n        data = json.dumps(body).encode(\"utf-8\")\n    req = urllib.request.Request(url, data=data, headers=headers, method=method)\n    try:\n        with urllib.request.urlopen(req, timeout=120) as resp:\n            raw = resp.read().decode(\"utf-8\")\n            if not raw.strip():\n                return None\n            return json.loads(raw)\n    except urllib.error.HTTPError as e:\n        detail = e.read().decode(\"utf-8\", errors=\"replace\")\n        raise RuntimeError(f\"HTTP {e.code} {method} {url}: {detail[:4000]}\") from e\n\n\ndef _http_error_hint(err_text: str) -\u003e str:\n    if \"403\" in err_text or \"1010\" in err_text:\n        return \"Use a Personal API key with the required preset (Parsing rules or Alerts).\"\n    if \"400\" in err_text:\n        return \"Request body rejected (check enum values and field names in the error text).\"\n    return \"\"\n\n\ndef _rule_sets_from_response(raw: Any) -\u003e list:\n    if raw is None:\n        return []\n    if isinstance(raw, dict):\n        for key in (\"ruleGroups\", \"companyRulesData\", \"data\", \"items\", \"ruleSets\"):\n            v = raw.get(key)\n            if isinstance(v, list):\n                return v\n    if isinstance(raw, list):\n        return raw\n    return []\n\n\ndef rule_group_order_after_otel(groups: List[Any]) -\u003e int:\n    orders: List[int] = []\n    otel_order: Optional[int] = None\n    for g in groups:\n        if not isinstance(g, dict):\n            continue\n        o = g.get(\"order\")\n        if isinstance(o, (int, float)):\n            io = int(o)\n            orders.append(io)\n            if g.get(\"name\") == OTEL_RULE_GROUP_NAME:\n                otel_order = io\n    mx = max(orders) if orders else 0\n    floor = max(mx, otel_order if otel_order is not None else 0)\n    return floor + 1\n\n\ndef _severity_extract_subgroup(order: int) -\u003e Dict[str, Any]:\n    return {\n        \"order\": order,\n        \"enabled\": True,\n        \"rules\": [\n            {\n                \"name\": \"JSON extract level to severity\",\n                \"description\": \"Map JSON level field to Coralogix severity for alert filters\",\n                \"enabled\": True,\n                \"order\": 1,\n                \"sourceField\": \"text.level\",\n                \"parameters\": {\n                    \"jsonExtractParameters\": {\n                        \"destinationFieldType\": \"DESTINATION_FIELD_SEVERITY\",\n                        \"rule\": \"level\",\n                    }\n                },\n            }\n        ],\n    }\n\n\ndef _timestamp_extract_subgroup(order: int) -\u003e Dict[str, Any]:\n    return {\n        \"order\": order,\n        \"enabled\": True,\n        \"rules\": [\n            {\n                \"name\": \"Timestamp extract from log body\",\n                \"description\": \"Override Coralogix timestamp with JSON timestamp field (training misconfig)\",\n                \"enabled\": True,\n                \"order\": 1,\n                \"sourceField\": \"text.timestamp\",\n                \"parameters\": {\n                    \"extractTimestampParameters\": {\n                        \"format\": \"%Y-%m-%dT%H:%M:%S.%fZ\",\n                        \"standard\": \"STRFTIME\",\n                    }\n                },\n            }\n        ],\n    }\n\n\ndef _event_timestamp_subgroup(order: int) -\u003e Dict[str, Any]:\n    return {\n        \"order\": order,\n        \"enabled\": True,\n        \"rules\": [\n            {\n                \"name\": \"Copy timestamp to event_timestamp\",\n                \"description\": \"Preserve original event time without overriding system timestamp\",\n                \"enabled\": True,\n                \"order\": 1,\n                \"sourceField\": \"text.timestamp\",\n                \"parameters\": {\n                    \"extractParameters\": {\n                        \"rule\": \"(?P\u003cevent_timestamp\u003e.*)\",\n                    }\n                },\n            }\n        ],\n    }\n\n\ndef parsing_rule_subgroups() -\u003e List[Dict[str, Any]]:\n    subgroups = [_severity_extract_subgroup(1)]\n    if PARSING_MODE == \"timestamp_override\":\n        subgroups.append(_timestamp_extract_subgroup(2))\n    elif PARSING_MODE == \"event_field\":\n        subgroups.append(_event_timestamp_subgroup(2))\n    elif PARSING_MODE == \"ingestion\":\n        pass\n    else:\n        emit(\"WARNING\", \"Unknown PARSING_MODE; using timestamp_override\", parsing_mode=PARSING_MODE)\n        subgroups.append(_timestamp_extract_subgroup(2))\n    return subgroups\n\n\ndef ensure_parsing_rule_group() -\u003e None:\n    app, sub = ingest_dims()\n    if not app or not sub:\n        emit(\n            \"ERROR\",\n            \"Set CX_INGEST_APPLICATION_NAME and CX_INGEST_SUBSYSTEM_NAME to match OTel ingest dimensions\",\n        )\n        sys.exit(1)\n    if not KEY or not DOMAIN:\n        emit(\"ERROR\", \"CORALOGIX_PERSONAL_KEY and CORALOGIX_DOMAIN are required\")\n        sys.exit(1)\n    if not RULE_GROUPS_URL:\n        emit(\"ERROR\", \"Could not derive rule groups URL from CORALOGIX_DOMAIN\")\n        sys.exit(1)\n\n    try:\n        existing_raw = http_json_or_fail(\"GET\", RULE_GROUPS_URL)\n    except Exception as e:\n        emit(\"ERROR\", \"Parsing rules GET failed\", error=str(e)[:2000])\n        sys.exit(1)\n\n    groups = _rule_sets_from_response(existing_raw)\n    for g in groups:\n        if isinstance(g, dict) and g.get(\"name\") == PARSING_GROUP_NAME:\n            emit(\n                \"INFO\",\n                \"Parsing rule group already exists; skipping create\",\n                group_name=PARSING_GROUP_NAME,\n                parsing_mode=PARSING_MODE,\n                hint=\"Delete the group in Coralogix UI or remove this scenario via the training CLI before changing PARSING_MODE\",\n            )\n            return\n\n    next_order = rule_group_order_after_otel(groups)\n    create_body = {\n        \"name\": PARSING_GROUP_NAME,\n        \"description\": \"Scenario 020: severity mapping + optional timestamp extract for delayed-log-alert training\",\n        \"enabled\": True,\n        \"order\": next_order,\n        \"ruleMatchers\": [\n            {\"applicationName\": {\"value\": app}},\n            {\"subsystemName\": {\"value\": sub}},\n        ],\n        \"ruleSubgroups\": parsing_rule_subgroups(),\n    }\n\n    try:\n        http_json_or_fail(\"POST\", RULE_GROUPS_URL, create_body)\n    except RuntimeError as e:\n        et = str(e)\n        hint = _http_error_hint(et)\n        emit(\n            \"ERROR\",\n            \"Rule group POST failed\"\n            + (f\" ({hint})\" if hint else \"\"),\n            error=et[:2000],\n        )\n        sys.exit(1)\n\n    emit(\n        \"INFO\",\n        \"Parsing rule group created\",\n        group_name=PARSING_GROUP_NAME,\n        rule_group_order=next_order,\n        parsing_mode=PARSING_MODE,\n    )\n\n\ndef _alert_defs_from_response(raw: Any) -\u003e List[Dict[str, Any]]:\n    if isinstance(raw, dict):\n        for key in (\"alertDefs\", \"alert_defs\", \"data\", \"items\"):\n            v = raw.get(key)\n            if isinstance(v, list):\n                return [x for x in v if isinstance(x, dict)]\n    if isinstance(raw, list):\n        return [x for x in raw if isinstance(x, dict)]\n    return []\n\n\ndef _alert_name(item: Dict[str, Any]) -\u003e Optional[str]:\n    props = item.get(\"alertDefProperties\")\n    if isinstance(props, dict):\n        n = props.get(\"name\")\n        if isinstance(n, str):\n            return n\n    n = item.get(\"name\")\n    return n if isinstance(n, str) else None\n\n\ndef alert_time_window_enum() -\u003e str:\n    if ALERT_WINDOW_MINUTES == 2:\n        emit(\n            \"WARNING\",\n            \"ALERT_WINDOW_MINUTES=2 is not supported by the Alerts API; using 5-minute window\",\n            requested_minutes=2,\n        )\n    return ALERT_WINDOW_MINUTES_MAP.get(\n        ALERT_WINDOW_MINUTES,\n        \"LOGS_TIME_WINDOW_VALUE_MINUTES_5_OR_UNSPECIFIED\",\n    )\n\n\ndef alert_create_body(app: str, sub: str) -\u003e Dict[str, Any]:\n    return {\n        \"alertDefProperties\": {\n            \"name\": ALERT_NAME,\n            \"description\": ALERT_DESCRIPTION,\n            \"enabled\": True,\n            \"type\": \"ALERT_DEF_TYPE_LOGS_THRESHOLD\",\n            \"logsThreshold\": {\n                \"logsFilter\": {\n                    \"simpleFilter\": {\n                        \"luceneQuery\": ALERT_LUCENE_QUERY,\n                        \"labelFilters\": {\n                            \"subsystemName\": [\n                                {\n                                    \"operation\": \"LOG_FILTER_OPERATION_TYPE_IS_OR_UNSPECIFIED\",\n                                    \"value\": sub,\n                                }\n                            ],\n                            \"severities\": [\"LOG_SEVERITY_ERROR\"],\n                        },\n                    }\n                },\n                \"rules\": [\n                    {\n                        \"condition\": {\n                            \"conditionType\": \"LOGS_THRESHOLD_CONDITION_TYPE_MORE_THAN_OR_UNSPECIFIED\",\n                            \"threshold\": ALERT_THRESHOLD,\n                            \"timeWindow\": {\n                                \"logsTimeWindowSpecificValue\": alert_time_window_enum(),\n                            },\n                        },\n                        \"override\": {\n                            \"priority\": \"ALERT_DEF_PRIORITY_P5_OR_UNSPECIFIED\",\n                        },\n                    }\n                ],\n            },\n        }\n    }\n\n\ndef ensure_alert() -\u003e None:\n    app, sub = ingest_dims()\n    if not KEY or not DOMAIN:\n        emit(\"ERROR\", \"CORALOGIX_PERSONAL_KEY and CORALOGIX_DOMAIN are required to create the alert\")\n        sys.exit(1)\n    if not ALERTS_URL:\n        emit(\"ERROR\", \"Could not derive alerts URL from CORALOGIX_DOMAIN\")\n        sys.exit(1)\n\n    window_enum = alert_time_window_enum()\n    emit(\n        \"INFO\",\n        \"Alert sync starting\",\n        alert_name=ALERT_NAME,\n        threshold=ALERT_THRESHOLD,\n        window_minutes=ALERT_WINDOW_MINUTES,\n        logs_time_window_enum=window_enum,\n        lucene_query=ALERT_LUCENE_QUERY,\n    )\n\n    try:\n        existing = http_json_or_fail(\"GET\", ALERTS_URL)\n    except Exception as e:\n        emit(\"ERROR\", \"GET /alerts/alerts/v3 failed\", error=str(e)[:2000])\n        sys.exit(1)\n\n    for item in _alert_defs_from_response(existing):\n        if _alert_name(item) == ALERT_NAME:\n            emit(\n                \"INFO\",\n                \"Alert already exists; skipping create\",\n                alert_name=ALERT_NAME,\n                alert_id=item.get(\"id\"),\n                hint=\"Delete the alert in Coralogix UI before changing ALERT_WINDOW_MINUTES or threshold\",\n            )\n            return\n\n    try:\n        created = http_json_or_fail(\"POST\", ALERTS_URL, alert_create_body(app, sub))\n    except RuntimeError as e:\n        et = str(e)\n        hint = _http_error_hint(et)\n        emit(\n            \"ERROR\",\n            \"POST /alerts/alerts/v3 failed\" + (f\" ({hint})\" if hint else \"\"),\n            error=et[:2000],\n        )\n        sys.exit(1)\n\n    new_id: Optional[str] = None\n    if isinstance(created, dict):\n        ad = created.get(\"alertDef\")\n        if isinstance(ad, dict) and isinstance(ad.get(\"id\"), str):\n            new_id = ad.get(\"id\")\n    emit(\"INFO\", \"Alert created\", alert_name=ALERT_NAME, alert_id=new_id)\n\n\ndef utc_now_log_timestamp() -\u003e str:\n    return datetime.now(timezone.utc).strftime(\"%Y-%m-%dT%H:%M:%S.%f\")[:-3] + \"Z\"\n\n\ndef make_error_record(app: str, sub: str, burst_id: str, message: str) -\u003e Dict[str, Any]:\n    return {\n        \"timestamp\": utc_now_log_timestamp(),\n        \"level\": \"ERROR\",\n        \"severity\": 5,\n        \"severityText\": \"error\",\n        \"applicationName\": app,\n        \"subsystemName\": sub,\n        \"scenario_id\": SCENARIO_ID,\n        \"burst_id\": burst_id,\n        \"message\": message,\n    }\n\n\ndef run_log_pipeline() -\u003e None:\n    app, sub = ingest_dims()\n    emit(\n        \"INFO\",\n        \"Log pipeline starting\",\n        ship_batch_seconds=SHIP_BATCH_SECONDS,\n        error_burst_count=ERROR_BURST_COUNT,\n        burst_span_seconds=BURST_SPAN_SECONDS,\n        cycle_pause_seconds=CYCLE_PAUSE_SECONDS,\n    )\n\n    cycle = 0\n    while True:\n        cycle += 1\n        burst_id = str(uuid.uuid4())\n        event_time_start = utc_now_log_timestamp()\n        batch: List[Dict[str, Any]] = []\n        interval = BURST_SPAN_SECONDS / float(ERROR_BURST_COUNT)\n\n        emit(\n            \"INFO\",\n            \"Burst generation started\",\n            cycle=cycle,\n            burst_id=burst_id,\n            event_time_start=event_time_start,\n            queued_target=ERROR_BURST_COUNT,\n        )\n\n        for i in range(ERROR_BURST_COUNT):\n            batch.append(\n                make_error_record(\n                    app,\n                    sub,\n                    burst_id,\n                    f\"simulated payment failure burst={burst_id} seq={i + 1}\",\n                )\n            )\n            if i \u003c ERROR_BURST_COUNT - 1:\n                time.sleep(interval)\n\n        emit(\n            \"INFO\",\n            \"Burst queued; simulating shipper batch delay\",\n            burst_id=burst_id,\n            queued=len(batch),\n            ship_delay_seconds=SHIP_BATCH_SECONDS,\n            first_event_timestamp=batch[0][\"timestamp\"] if batch else None,\n            last_event_timestamp=batch[-1][\"timestamp\"] if batch else None,\n        )\n        time.sleep(float(SHIP_BATCH_SECONDS))\n\n        for rec in batch:\n            print(json.dumps(rec, ensure_ascii=False), flush=True)\n\n        emit(\n            \"INFO\",\n            \"Burst flushed to stdout\",\n            burst_id=burst_id,\n            flushed=len(batch),\n            ship_delay_seconds=SHIP_BATCH_SECONDS,\n        )\n\n        if CYCLE_PAUSE_SECONDS \u003e 0:\n            time.sleep(float(CYCLE_PAUSE_SECONDS))\n\n\ndef main() -\u003e None:\n    emit(\n        \"INFO\",\n        \"Scenario 020 bootstrap\",\n        parsing_mode=PARSING_MODE,\n        ship_batch_seconds=SHIP_BATCH_SECONDS,\n    )\n    ensure_parsing_rule_group()\n    ensure_alert()\n    run_log_pipeline()\n\n\nif __name__ == \"__main__\":\n    main()\n"},"kind":"ConfigMap","metadata":{"annotations":{},"labels":{"app":"scenario-020-delayed-log-alert","cx-training":"true"},"name":"scenario-020-delayed-log-alert-script","namespace":"delayed-log-alert-demo"}}
+  creationTimestamp: "2026-12-03T21:09:24Z"
+  labels:
+    app: scenario-020-delayed-log-alert
+    cx-training: "true"
+  name: scenario-020-delayed-log-alert-script
+  namespace: delayed-log-alert-demo
+  resourceVersion: "2289636"
+  uid: 511bcb9c-6eb2-438c-8f52-933b08d2289a

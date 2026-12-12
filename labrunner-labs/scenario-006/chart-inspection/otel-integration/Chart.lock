@@ -1,0 +1,39 @@
+dependencies:
+- name: opentelemetry-collector
+  repository: https://cgx.jfrog.io/artifactory/coralogix-charts-virtual
+  version: 0.142.0
+- name: opentelemetry-operator
+  repository: https://open-telemetry.github.io/opentelemetry-helm-charts
+  version: 0.128.0
+- name: opentelemetry-collector
+  repository: https://cgx.jfrog.io/artifactory/coralogix-charts-virtual
+  version: 0.142.0
+- name: opentelemetry-collector
+  repository: https://cgx.jfrog.io/artifactory/coralogix-charts-virtual
+  version: 0.142.0
+- name: opentelemetry-collector
+  repository: https://cgx.jfrog.io/artifactory/coralogix-charts-virtual
+  version: 0.142.0
+- name: opentelemetry-collector
+  repository: https://cgx.jfrog.io/artifactory/coralogix-charts-virtual
+  version: 0.142.0
+- name: opentelemetry-collector
+  repository: https://cgx.jfrog.io/artifactory/coralogix-charts-virtual
+  version: 0.142.0
+- name: opentelemetry-collector
+  repository: https://cgx.jfrog.io/artifactory/coralogix-charts-virtual
+  version: 0.142.0
+- name: coralogix-ebpf-profiler
+  repository: https://cgx.jfrog.io/artifactory/coralogix-charts
+  version: 0.0.16
+- name: opentelemetry-collector
+  repository: https://cgx.jfrog.io/artifactory/coralogix-charts-virtual
+  version: 0.142.0
+- name: opentelemetry-ebpf-instrumentation
+  repository: https://cgx.jfrog.io/artifactory/coralogix-charts
+  version: 0.1.29
+- name: coralogix-operator
+  repository: https://cgx.jfrog.io/artifactory/coralogix-charts-virtual
+  version: 2.17.0
+digest: sha256:4c9cd306064934c80bc02ae41457f9e017b6f42acb4bd6200269c9a1af965a76
+generated: "2026-10-29T12:56:26.885588969Z"

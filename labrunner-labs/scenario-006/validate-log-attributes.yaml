@@ -1,0 +1,49 @@
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: localhost:4318
+
+processors:
+  transform/scenario006-log-attributes:
+    error_mode: ignore
+    log_statements:
+      - context: log
+        conditions:
+          - |
+            resource.attributes["deployment.environment"] == "training"
+            and scope.name == "quota-chaos-generator"
+        statements:
+          - |
+            delete_key(resource.attributes, "dd.service")
+            where resource.attributes["dd.service"] != nil
+            and resource.attributes["dd.service"] == resource.attributes["service.name"]
+          - |
+            delete_key(log.attributes, "source.app")
+            where log.attributes["source.app"] != nil
+            and log.attributes["source.app"] == resource.attributes["service.namespace"]
+          - |
+            delete_key(log.attributes, "source.subsystem")
+            where log.attributes["source.subsystem"] != nil
+            and log.attributes["source.subsystem"] == resource.attributes["service.name"]
+          - delete_key(resource.attributes, "dd.version")
+          - delete_key(resource.attributes, "os.description")
+          - delete_key(resource.attributes, "cloud.account.id")
+          - delete_key(resource.attributes, "cloud.availability_zone")
+          - delete_key(resource.attributes, "cloud.platform")
+          - delete_key(resource.attributes, "cloud.provider")
+          - delete_key(resource.attributes, "cloud.region")
+          - delete_key(resource.attributes, "host.image.id")
+          - delete_key(log.attributes, "log.file.path")
+          - delete_key(log.attributes, "log.iostream")
+          - delete_key(log.attributes, "logtag")
+
+exporters:
+  debug: {}
+
+service:
+  pipelines:
+    logs:
+      receivers: [otlp]
+      processors: [transform/scenario006-log-attributes]
+      exporters: [debug]

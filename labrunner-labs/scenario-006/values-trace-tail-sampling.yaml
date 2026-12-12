@@ -1,0 +1,92 @@
+opentelemetry-agent:
+  config:
+    processors:
+      tail_sampling/scenario006:
+        decision_wait: 10s
+        num_traces: 10000
+        expected_new_traces_per_sec: 50
+
+        policies:
+          - name: preserve-unrelated-workloads
+            type: ottl_condition
+            ottl_condition:
+              error_mode: ignore
+              span:
+                - |
+                  resource.attributes["deployment.environment"] != "training"
+                  or scope.name != "quota-chaos-generator"
+
+          - name: preserve-unknown-criticality
+            type: ottl_condition
+            ottl_condition:
+              error_mode: ignore
+              span:
+                - |
+                  resource.attributes["cx.criticality"] != "critical"
+                  and resource.attributes["cx.criticality"] != "non-critical"
+
+          - name: critical-errors-100
+            type: ottl_condition
+            ottl_condition:
+              error_mode: ignore
+              span:
+                - |
+                  resource.attributes["deployment.environment"] == "training"
+                  and scope.name == "quota-chaos-generator"
+                  and resource.attributes["cx.criticality"] == "critical"
+                  and span.status.code == STATUS_CODE_ERROR
+
+          - name: noncritical-errors-10
+            type: and
+            and:
+              and_sub_policy:
+                - name: noncritical-error-condition
+                  type: ottl_condition
+                  ottl_condition:
+                    error_mode: ignore
+                    span:
+                      - |
+                        resource.attributes["deployment.environment"] == "training"
+                        and scope.name == "quota-chaos-generator"
+                        and resource.attributes["cx.criticality"] == "non-critical"
+                        and span.status.code == STATUS_CODE_ERROR
+
+                - name: retain-ten-percent
+                  type: probabilistic
+                  probabilistic:
+                    sampling_percentage: 10
+
+          - name: normal-traces-1
+            type: and
+            and:
+              and_sub_policy:
+                - name: normal-span-condition
+                  type: ottl_condition
+                  ottl_condition:
+                    error_mode: ignore
+                    span:
+                      - |
+                        resource.attributes["deployment.environment"] == "training"
+                        and scope.name == "quota-chaos-generator"
+                        and span.status.code != STATUS_CODE_ERROR
+                        and (
+                          resource.attributes["cx.criticality"] == "critical"
+                          or resource.attributes["cx.criticality"] == "non-critical"
+                        )
+
+                - name: retain-one-percent
+                  type: probabilistic
+                  probabilistic:
+                    sampling_percentage: 1
+
+    service:
+      pipelines:
+        traces/scenario006-optimized:
+          receivers:
+            - forward/scenario006-traces
+          processors:
+            - filter/scenario006-healthcheck
+            - tail_sampling/scenario006
+            - batch
+          exporters:
+            - coralogix

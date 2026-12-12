@@ -1,0 +1,76 @@
+apiVersion: v2
+dependencies:
+- alias: opentelemetry-agent
+  condition: opentelemetry-agent.enabled
+  name: opentelemetry-collector
+  repository: https://cgx.jfrog.io/artifactory/coralogix-charts-virtual
+  version: 0.142.0
+- alias: opentelemetry-autoinstrumentation
+  condition: opentelemetry-autoinstrumentation.enabled
+  name: opentelemetry-operator
+  repository: https://open-telemetry.github.io/opentelemetry-helm-charts
+  version: 0.128.0
+- alias: opentelemetry-agent-windows
+  condition: opentelemetry-agent-windows.enabled
+  name: opentelemetry-collector
+  repository: https://cgx.jfrog.io/artifactory/coralogix-charts-virtual
+  version: 0.142.0
+- alias: opentelemetry-cluster-collector
+  condition: opentelemetry-cluster-collector.enabled
+  name: opentelemetry-collector
+  repository: https://cgx.jfrog.io/artifactory/coralogix-charts-virtual
+  version: 0.142.0
+- alias: opentelemetry-receiver
+  condition: opentelemetry-receiver.enabled
+  name: opentelemetry-collector
+  repository: https://cgx.jfrog.io/artifactory/coralogix-charts-virtual
+  version: 0.142.0
+- alias: opentelemetry-gateway
+  condition: opentelemetry-gateway.enabled
+  name: opentelemetry-collector
+  repository: https://cgx.jfrog.io/artifactory/coralogix-charts-virtual
+  version: 0.142.0
+- alias: opentelemetry-agent-eks-fargate
+  condition: opentelemetry-agent-eks-fargate.enabled
+  name: opentelemetry-collector
+  repository: https://cgx.jfrog.io/artifactory/coralogix-charts-virtual
+  version: 0.142.0
+- alias: opentelemetry-agent-eks-fargate-monitoring
+  condition: opentelemetry-agent-eks-fargate-monitoring.enabled
+  name: opentelemetry-collector
+  repository: https://cgx.jfrog.io/artifactory/coralogix-charts-virtual
+  version: 0.142.0
+- alias: coralogix-ebpf-profiler
+  condition: coralogix-ebpf-profiler.enabled
+  name: coralogix-ebpf-profiler
+  repository: https://cgx.jfrog.io/artifactory/coralogix-charts
+  version: 0.0.16
+- alias: opentelemetry-ebpf-profiler
+  condition: opentelemetry-ebpf-profiler.enabled
+  name: opentelemetry-collector
+  repository: https://cgx.jfrog.io/artifactory/coralogix-charts-virtual
+  version: 0.142.0
+- alias: opentelemetry-ebpf-instrumentation
+  condition: opentelemetry-ebpf-instrumentation.enabled
+  name: opentelemetry-ebpf-instrumentation
+  repository: https://cgx.jfrog.io/artifactory/coralogix-charts
+  version: 0.1.29
+- alias: coralogix-operator
+  condition: coralogix-operator.enabled
+  name: coralogix-operator
+  repository: https://cgx.jfrog.io/artifactory/coralogix-charts-virtual
+  version: 2.17.0
+description: OpenTelemetry Integration
+keywords:
+- OpenTelemetry Collector
+- OpenTelemetry Agent
+- OpenTelemetry Integration
+- Kubernetes
+- Coralogix
+maintainers:
+- email: platform@coralogix.com
+  name: Coralogix
+name: otel-integration
+sources:
+- https://github.com/coralogix/opentelemetry-helm-charts/tree/main/charts/opentelemetry-collector
+version: 0.0.371
