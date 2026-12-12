@@ -1,0 +1,23 @@
+services:
+  claude-otel-collector:
+    image: otel/opentelemetry-collector:0.165.0
+    container_name: claude-otel-collector
+    restart: unless-stopped
+
+    command:
+      - "--config=/etc/otelcol/config.yaml"
+
+    env_file:
+      - ../.env
+
+    volumes:
+      - ./config-dual.yaml:/etc/otelcol/config.yaml:ro
+
+    ports:
+      - "127.0.0.1:4318:4318"
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

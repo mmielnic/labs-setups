@@ -1,0 +1,70 @@
+# Second flagd server, used only by the "bad release" demo.
+# It serves one flag, emailMemoryLeak, always at 1000x. "Releasing" email
+# v3.2.0 points email's FLAGD_HOST here; rolling back points it at the main
+# flagd again. The main flagd and the rest of the shop are untouched.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: flagd-email-v2
+  namespace: demo
+data:
+  flags.json: |
+    {
+      "$schema": "https://flagd.dev/schema/v0/flags.json",
+      "flags": {
+        "emailMemoryLeak": {
+          "defaultVariant": "1000x",
+          "state": "ENABLED",
+          "variants": { "1000x": 1000, "off": 0 }
+        }
+      }
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: flagd-email-v2
+  namespace: demo
+  labels:
+    app.kubernetes.io/name: flagd-email-v2
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: flagd-email-v2
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: flagd-email-v2
+    spec:
+      containers:
+        - name: flagd
+          image: ghcr.io/open-feature/flagd:v0.16.0
+          command: ["/flagd-build", "start", "--port", "8013", "--ofrep-port", "8016",
+                    "--uri", "file:/etc/flagd/flags.json"]
+          ports:
+            - { name: rpc, containerPort: 8013 }
+            - { name: ofrep, containerPort: 8016 }
+          env:
+            - { name: GOMEMLIMIT, value: 40MiB }
+          resources:
+            requests: { cpu: 10m, memory: 32Mi }
+            limits: { memory: 64Mi }
+          volumeMounts:
+            - { name: flags, mountPath: /etc/flagd }
+      volumes:
+        - name: flags
+          configMap:
+            name: flagd-email-v2
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: flagd-email-v2
+  namespace: demo
+spec:
+  selector:
+    app.kubernetes.io/name: flagd-email-v2
+  ports:
+    - { name: rpc, port: 8013, targetPort: 8013 }
+    - { name: ofrep, port: 8016, targetPort: 8016 }

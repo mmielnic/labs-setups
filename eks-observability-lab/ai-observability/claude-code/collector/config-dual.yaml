@@ -1,0 +1,67 @@
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 0.0.0.0:4318
+
+processors:
+  batch/corporate:
+    timeout: 5s
+    send_batch_size: 512
+
+  batch/lab:
+    timeout: 5s
+    send_batch_size: 512
+
+exporters:
+  debug/corporate:
+    verbosity: detailed
+
+  debug/lab:
+    verbosity: detailed
+
+  otlphttp/us2:
+    endpoint: ${env:CX_OTLP_ENDPOINT}
+    headers:
+      Authorization: "Bearer ${env:CX_API_KEY}"
+    compression: gzip
+    sending_queue:
+      enabled: true
+      queue_size: 1000
+    retry_on_failure:
+      enabled: true
+      initial_interval: 5s
+      max_interval: 30s
+      max_elapsed_time: 300s
+
+service:
+  pipelines:
+    metrics/corporate:
+      receivers: [otlp]
+      processors: [batch/corporate]
+      exporters: [debug/corporate]
+
+    metrics/lab:
+      receivers: [otlp]
+      processors: [batch/lab]
+      exporters: [debug/lab, otlphttp/us2]
+
+    logs/corporate:
+      receivers: [otlp]
+      processors: [batch/corporate]
+      exporters: [debug/corporate]
+
+    logs/lab:
+      receivers: [otlp]
+      processors: [batch/lab]
+      exporters: [debug/lab, otlphttp/us2]
+
+    traces/corporate:
+      receivers: [otlp]
+      processors: [batch/corporate]
+      exporters: [debug/corporate]
+
+    traces/lab:
+      receivers: [otlp]
+      processors: [batch/lab]
+      exporters: [debug/lab, otlphttp/us2]
