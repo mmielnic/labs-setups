@@ -1,6 +1,6 @@
 resource "coralogix_configuration_group" "hostmetrics_tuning" {
   name           = "eks-lab-hostmetrics-tunning"
-  description    = "change host metrics collection interval from 30s to 60s using OpAMP"
+  description    = "change host metrics collection interval from 30s to 45s using OpAMP"
   priority_order = 0
 
   family = {
@@ -21,7 +21,6 @@ resource "coralogix_configuration_group" "hostmetrics_tuning" {
             attributes = {
               "cx.cluster.name" = "msm-tam-lab-cluster"
               "cx.agent.type"   = "agent"
-              "k8s.pod.name"    = "coralogix-opentelemetry-agent-sv877"
             }
           }
         }
