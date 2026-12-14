@@ -15,7 +15,7 @@ A new version of `email` (3.2.0) is released. Minutes later an alert warns that 
 ## 0. Before the demo
 - Cluster up, pods spread over both nodes (appendix).
 - Main flag `emailMemoryLeak` is **off** (appendix: check the flag value).
-- **Apply the SLO alerts at least 1 hour before the demo** (6 hours for the slow-burn ones). Burn-rate alerts only start evaluating after one full window has passed since they were created.
+- The SLO burn-rate alerts are already in place, so there's nothing to do here. This only matters if you ever delete and recreate them: a new burn-rate alert looks back over a whole window (1 hour for the fast burn, 6 hours for the slow burn), so it needs that much time after creation before it can fire. In that case, create them at least 6 hours before the demo.
 - Have these open: your mailbox, Alerts, the dashboard **"Email memory: now vs forecast"**, APM → `email`, a terminal with `kubectl`.
 - **Start the cluster at least 20 minutes before the demo.** Freshly started containers warm up fast, so the predictive alert fires for several of them (`kafka`, `agent`, `accounting`...) for 1–3 minutes after a scale-up or a restart, and 3.1.0's latency is high in those first minutes too. `email`'s own start-up does not trigger it.
 - **Timing:** in the rehearsal the first OOMKill came about **4 minutes after the release**; the predictive alert fires about 2 minutes before it. Either release on stage ("let's ship 3.2.0") and keep talking, or release about 5 minutes before you start and tell it in the past tense.
@@ -25,7 +25,13 @@ A new version of `email` (3.2.0) is released. Minutes later an alert warns that 
 - The new pod is healthy, no errors. *"Release done, everything green."*
 
 ## 2. "A few minutes later, an email" (Alerts)
-- The email from **"EKS Lab – Container Will Hit Memory Limit"** (P2) arrives: container `email`, namespace `demo`. Open the alert from the email.
+- The email from **"EKS Lab – Container Will Hit Memory Limit"** (P2) arrives: container `email`, namespace `demo`. Open the alert from the link in that email, which goes to the `email` incident.
+  - Don't open it from the Alerts list. That shows the most recent result of the alert, which may belong to another container (for example `accounting`, pod `accounting-xxxx`). If you land there, go to **Incidents** and filter on container `email`.
+- **Why the alert can show another container.** It's **one alert for every container** in the cluster, grouped by cluster, namespace, container and pod. Each container fires and resolves its own result:
+  - when `email` leaks, you get the `email` result;
+  - when a container such as `accounting` has just started, its memory jumps during warm-up and it fires its own result for 1–3 minutes.
+  - Point it out to the audience: one alert definition covers every container, and each one is tracked on its own, so nobody writes an alert per service.
+  - To check in a rehearsal: that the email's link opens the `email` incident and not just the alert.
 - **Still nothing has failed.** No errors, no restarts.
 - What it does: it projects the last 3 minutes' memory trend 10 minutes ahead and fires if that reaches the container's memory limit. `kafka` and `accounting` sit at 80–85% all day without firing it; only a *growing* trend does.
 
